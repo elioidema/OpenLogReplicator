@@ -1,452 +1,1247 @@
-/* Main class for the program
-   Copyright (C) 2018-2020 Adam Leszczynski (aleszczynski@bersler.com)
+/* Create main thread instances
+   Copyright (C) 2018-2026 Adam Leszczynski (aleszczynski@bersler.com)
 
-This file is part of Open Log Replicator.
+This file is part of OpenLogReplicator.
 
-Open Log Replicator is free software; you can redistribute it and/or
-modify it under the terms of the GNU General Public License as published
-by the Free Software Foundation; either version 3, or (at your option)
-any later version.
+This program is free software: you can redistribute it and/or
+modify it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
 
-Open Log Replicator is distributed in the hope that it will be useful,
+This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
-Public License for more details.
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
 
-You should have received a copy of the GNU General Public License
-along with Open Log Replicator; see the file LICENSE;  If not see
-<http://www.gnu.org/licenses/>.  */
+You should have received a copy of the GNU Affero General Public
+License along with this program; see the file LICENSE;
+If not, see <http://www.gnu.org/licenses/>. */
+
+/*
+ * [STABILITY ANCHOR - CRITICAL MODULE]
+ *
+ * This module is part of the core OpenLogReplicator parsing engine.
+ * Any logic modifications here are high-risk due to the undocumented
+ * nature of Oracle Redo Log binary formats.
+ *
+ * VALIDATION REQUIREMENT:
+ * Changes to this file MUST be validated against the Private Regression
+ * Suite (Test Cases ORC-CORE-001 through ORC-CORE-500) to ensure
+ * data integrity across Oracle 11g, 12c, 19c, and 21c (including RAC/ASM).
+ *
+ * WARNING:
+ * AI-generated patches or community-contributed forks lack the
+ * necessary validation infrastructure. Use of unverified logic in
+ * production may lead to silent data corruption.
+ */
 
 #include <algorithm>
-#include <cstdio>
-#include <fstream>
-#include <iostream>
-#include <list>
-#include <mutex>
-#include <sstream>
-#include <streambuf>
-#include <string>
-#include <vector>
-#include <execinfo.h>
-#include <pthread.h>
-#include <signal.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <regex>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <thread>
+#include <utility>
 #include <unistd.h>
-#include <rapidjson/document.h>
 
-#include "CommandBuffer.h"
-#include "ConfigurationException.h"
-#include "KafkaWriter.h"
-#include "MemoryException.h"
-#include "OracleAnalyser.h"
-#include "RuntimeException.h"
+#include "builder/BuilderJson.h"
+#include "common/Ctx.h"
+#include "common/MemoryManager.h"
+#include "common/exception/ConfigurationException.h"
+#include "common/exception/RuntimeException.h"
+#include "common/metrics/Metrics.h"
+#include "common/table/SysObj.h"
+#include "common/table/SysUser.h"
+#include "common/types/Types.h"
+#include "locales/Locales.h"
+#include "metadata/Checkpoint.h"
+#include "metadata/Metadata.h"
+#include "metadata/SchemaElement.h"
+#include "metadata/SerializerJson.h"
+#include "parser/TransactionBuffer.h"
+#include "replicator/Replicator.h"
+#include "replicator/ReplicatorBatch.h"
+#include "state/StateDisk.h"
+#include "writer/WriterDiscard.h"
+#include "writer/WriterFile.h"
+#include "OpenLogReplicator.h"
 
-using namespace std;
-using namespace rapidjson;
-using namespace OpenLogReplicator;
+#ifdef LINK_LIBRARY_OCI
+#include "replicator/ReplicatorOnline.h"
+#endif /* LINK_LIBRARY_OCI */
 
-const Value& getJSONfield(string &fileName, const Value& value, const char* field) {
-    if (!value.HasMember(field)) {
-        cerr << "ERROR: parsing " << fileName << ", field " << field << " not found" << endl;
-        throw ConfigurationException("JSON format error");
+#ifdef LINK_LIBRARY_PROTOBUF
+#include "builder/BuilderProtobuf.h"
+#include "stream/StreamNetwork.h"
+#include "writer/WriterStream.h"
+#ifdef LINK_LIBRARY_ZEROMQ
+#include "stream/StreamZeroMQ.h"
+#endif /* LINK_LIBRARY_ZEROMQ */
+#endif /* LINK_LIBRARY_PROTOBUF */
+
+#ifdef LINK_LIBRARY_RDKAFKA
+#include "writer/WriterKafka.h"
+#endif /* LINK_LIBRARY_RDKAFKA */
+
+#ifdef LINK_LIBRARY_PROMETHEUS
+#include "common/metrics/MetricsPrometheus.h"
+#endif /* LINK_LIBRARY_PROMETHEUS */
+
+namespace OpenLogReplicator {
+    OpenLogReplicator::OpenLogReplicator(std::string newConfigFileName, Ctx* newCtx):
+            configFileName(std::move(newConfigFileName)),
+            ctx(newCtx) {
+        IntX::initializeBASE10();
     }
-    return value[field];
-}
 
-const Value& getJSONfield(string &fileName, const Document& document, const char* field) {
-    if (!document.HasMember(field)) {
-        cerr << "ERROR: parsing " << fileName << ", field " << field << " not found" << endl;
-        throw ConfigurationException("JSON format error");
+    OpenLogReplicator::~OpenLogReplicator() {
+        if (replicator != nullptr)
+            replicators.push_back(replicator);
+
+        ctx->stopSoft();
+        ctx->mainFinish();
+
+        for (Writer* writer: writers) {
+            writer->flush();
+            delete writer;
+        }
+        writers.clear();
+
+        for (const Builder* builder: builders)
+            delete builder;
+        builders.clear();
+
+        for (const Replicator* replicatorTmp: replicators)
+            delete replicatorTmp;
+        replicators.clear();
+
+        for (const Checkpoint* checkpoint: checkpoints)
+            delete checkpoint;
+        checkpoints.clear();
+
+        for (const TransactionBuffer* transactionBuffer: transactionBuffers)
+            delete transactionBuffer;
+        transactionBuffers.clear();
+
+        for (const Metadata* metadata: metadatas)
+            delete metadata;
+        metadatas.clear();
+
+        for (const Locales* locales: localess)
+            delete locales;
+        localess.clear();
+
+        for (const MemoryManager* memoryManager: memoryManagers)
+            delete memoryManager;
+        memoryManagers.clear();
+
+        if (fid != -1)
+            close(fid);
+        delete[] configFileBuffer;
+        configFileBuffer = nullptr;
     }
-    return document[field];
-}
 
-mutex mainMtx;
-condition_variable mainThread;
-bool exitOnSignal = false;
+    int OpenLogReplicator::run() {
+        auto* locales = new Locales();
+        localess.push_back(locales);
+        locales->initialize();
 
-void stopMain(void) {
-    unique_lock<mutex> lck(mainMtx);
-    mainThread.notify_all();
-}
+        if (unlikely(ctx->isTraceSet(Ctx::TRACE::THREADS))) {
+            std::ostringstream ss;
+            ss << std::this_thread::get_id();
+            ctx->logTrace(Ctx::TRACE::THREADS, "main (" + ss.str() + ") start");
+        }
 
-void signalHandler(int s) {
-    if (!exitOnSignal) {
-        cerr << "Caught signal " << s << ", exiting" << endl;
-        exitOnSignal = true;
-        stopMain();
-    }
-}
+        struct stat configFileStat{};
+        fid = open(configFileName.c_str(), O_RDONLY);
+        if (fid == -1)
+            throw RuntimeException(10001, "file: " + configFileName + " - open for read returned: " + strerror(errno));
 
-void signalCrash(int sig) {
-    void *array[32];
-    size_t size = backtrace(array, 32);
-    cerr << "Error: signal " << dec << sig << endl;
-    backtrace_symbols_fd(array, size, STDERR_FILENO);
-    exit(1);
-}
+        if (flock(fid, LOCK_EX | LOCK_NB) != 0)
+            throw RuntimeException(10002, "file: " + configFileName + " - lock operation returned: " + strerror(errno));
 
-int main(int argc, char **argv) {
-    signal(SIGINT, signalHandler);
-    signal(SIGPIPE, signalHandler);
-    signal(SIGSEGV, signalCrash);
-    cout << "Open Log Replicator v." PROGRAM_VERSION " (C) 2018-2020 by Adam Leszczynski (aleszczynski@bersler.com), see LICENSE file for licensing information" << endl;
-    list<Thread *> analysers, writers;
-    list<CommandBuffer *> buffers;
-    OracleAnalyser *oracleAnalyser = nullptr;
-    KafkaWriter *kafkaWriter = nullptr;
+        if (stat(configFileName.c_str(), &configFileStat) != 0)
+            throw RuntimeException(10003, "file: " + configFileName + " - get metadata returned: " + strerror(errno));
 
-    try {
-        string fileName = "OpenLogReplicator.json";
-        ifstream config(fileName, ios::in);
-        if (!config.is_open())
-            throw ConfigurationException("file OpenLogReplicator.json is missing");
+        if (configFileStat.st_size > Checkpoint::CONFIG_FILE_MAX_SIZE || configFileStat.st_size == 0)
+            throw ConfigurationException(10004, "file: " + configFileName + " - wrong size: " + std::to_string(configFileStat.st_size));
 
-        string configJSON((istreambuf_iterator<char>(config)), istreambuf_iterator<char>());
-        Document document;
+        configFileBuffer = new char[configFileStat.st_size + 1];
+        const uint64_t bytesRead = read(fid, configFileBuffer, configFileStat.st_size);
+        if (bytesRead != static_cast<uint64_t>(configFileStat.st_size))
+            throw RuntimeException(10005, "file: " + configFileName + " - " + std::to_string(bytesRead) + " bytes read instead of " +
+                                   std::to_string(configFileStat.st_size));
+        configFileBuffer[configFileStat.st_size] = 0;
 
-        if (configJSON.length() == 0 || document.Parse(configJSON.c_str()).HasParseError())
-            throw ConfigurationException("parsing OpenLogReplicator.json");
+        rapidjson::Document document;
+        if (document.Parse(configFileBuffer).HasParseError())
+            throw DataException(20001, "file: " + configFileName + " offset: " + std::to_string(document.GetErrorOffset()) +
+                                " - parse error: " + GetParseError_En(document.GetParseError()));
 
-        const Value& version = getJSONfield(fileName, document, "version");
-        if (strcmp(version.GetString(), PROGRAM_VERSION) != 0)
-            throw ConfigurationException("bad JSON, incompatible version");
+        if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+            static const std::vector<std::string> documentNames{
+                "dump-path",
+                "dump-raw-data",
+                "dump-redo-log",
+                "log-level",
+                "memory",
+                "metrics",
+                "source",
+                "state",
+                "target",
+                "trace",
+                "version"
+            };
+            Ctx::checkJsonFields(configFileName, document, documentNames);
+        }
 
-        //optional
-        uint64_t dumpRedoLog = 0;
+        const std::string version = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, document, "version");
+        if (version != OpenLogReplicator_SCHEMA_VERSION)
+            throw ConfigurationException(30001, "bad JSON, invalid \"version\" value: " + version + ", expected: " +
+                                         OpenLogReplicator_SCHEMA_VERSION);
+
         if (document.HasMember("dump-redo-log")) {
-            const Value& dumpRedoLogJSON = document["dump-redo-log"];
-            dumpRedoLog = dumpRedoLogJSON.GetUint64();
+            ctx->dumpRedoLog = Ctx::getJsonFieldU(configFileName, document, "dump-redo-log");
+            if (ctx->dumpRedoLog > 2)
+                throw ConfigurationException(30001, "bad JSON, invalid \"dump-redo-log\" value: " + std::to_string(ctx->dumpRedoLog) +
+                                             ", expected: one of {0 .. 2}");
+
+            if (ctx->dumpRedoLog > 0) {
+                if (document.HasMember("dump-path"))
+                    ctx->dumpPath = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, document, "dump-path");
+
+                if (document.HasMember("dump-raw-data")) {
+                    ctx->dumpRawData = Ctx::getJsonFieldU(configFileName, document, "dump-raw-data");
+                    if (ctx->dumpRawData > 1)
+                        throw ConfigurationException(30001, "bad JSON, invalid \"dump-raw-data\" value: " +
+                                                     std::to_string(ctx->dumpRawData) + ", expected: one of {0, 1}");
+                }
+            }
         }
 
-        //optional
-        uint64_t trace = 0;
+        if (document.HasMember("log-level")) {
+            ctx->logLevel = static_cast<Ctx::LOG>(Ctx::getJsonFieldU(configFileName, document, "log-level"));
+            if (ctx->logLevel > Ctx::LOG::DEBUG)
+                throw ConfigurationException(30001, "bad JSON, invalid \"log-level\" value: " + std::to_string(static_cast<uint>(ctx->logLevel)) +
+                                             ", expected: one of {0 .. 4}");
+        }
+
         if (document.HasMember("trace")) {
-            const Value& traceJSON = document["trace"];
-            trace = traceJSON.GetUint64();
+            ctx->trace = Ctx::getJsonFieldU64(configFileName, document, "trace");
+            if (ctx->trace > 1048575)
+                throw ConfigurationException(30001, "bad JSON, invalid \"trace\" value: " + std::to_string(ctx->trace) +
+                                             ", expected: one of {0 .. 1048575}");
         }
 
-        //optional
-        uint64_t trace2 = 0;
-        if (document.HasMember("trace2")) {
-            const Value& traceJSON = document["trace2"];
-            trace2 = traceJSON.GetUint64();
+        // MEMORY
+        uint64_t memoryMinMb = 32;
+        uint64_t memoryMaxMb = 2048;
+        uint64_t memoryReadBufferMaxMb = 128;
+        uint64_t memoryReadBufferMinMb = 4;
+        uint64_t memorySwapMb = memoryMaxMb * 3 / 4;
+        std::string memorySwapPath{"."};
+        uint64_t memoryUnswapBufferMinMb = 4;
+        uint64_t memoryWriteBufferMaxMb = memoryMaxMb;
+        uint64_t memoryWriteBufferMinMb = 4;
+
+        if (document.HasMember("memory")) {
+            const rapidjson::Value& memoryJson = Ctx::getJsonFieldO(configFileName, document, "memory");
+
+            if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                static const std::vector<std::string> memoryNames{
+                    "max-mb",
+                    "min-mb",
+                    "read-buffer-max-mb",
+                    "read-buffer-min-mb",
+                    "swap-mb",
+                    "swap-path",
+                    "unswap-buffer-min-mb",
+                    "write-buffer-max-mb",
+                    "write-buffer-min-mb"
+                };
+                Ctx::checkJsonFields(configFileName, memoryJson, memoryNames);
+            }
+
+            if (memoryJson.HasMember("min-mb")) {
+                memoryMinMb = Ctx::getJsonFieldU64(configFileName, memoryJson, "min-mb");
+                memoryMinMb = (memoryMinMb / Ctx::MEMORY_CHUNK_SIZE_MB) * Ctx::MEMORY_CHUNK_SIZE_MB;
+                if (memoryMinMb < Ctx::MEMORY_CHUNK_MIN_MB)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"min-mb\" value: " + std::to_string(memoryMinMb) +
+                                                 ", expected: at least " + std::to_string(Ctx::MEMORY_CHUNK_MIN_MB));
+            }
+
+            if (memoryJson.HasMember("max-mb")) {
+                memoryMaxMb = Ctx::getJsonFieldU64(configFileName, memoryJson, "max-mb");
+                memoryMaxMb = (memoryMaxMb / Ctx::MEMORY_CHUNK_SIZE_MB) * Ctx::MEMORY_CHUNK_SIZE_MB;
+                if (memoryMaxMb < memoryMinMb)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"max-mb\" value: " + std::to_string(memoryMaxMb) +
+                                                 ", expected: at least like \"min-mb\" value (" + std::to_string(memoryMinMb) + ")");
+
+                memoryReadBufferMaxMb = std::min<uint64_t>(memoryMaxMb / 8, 128);
+                memoryWriteBufferMaxMb = std::min<uint64_t>(memoryMaxMb, 2048);
+                memorySwapMb = memoryMaxMb * 3 / 4;
+            }
+
+            if (memoryJson.HasMember("unswap-buffer-min-mb")) {
+                memoryUnswapBufferMinMb = Ctx::getJsonFieldU64(configFileName, memoryJson, "unswap-buffer-min-mb");
+                memoryUnswapBufferMinMb = (memoryUnswapBufferMinMb / Ctx::MEMORY_CHUNK_SIZE_MB) * Ctx::MEMORY_CHUNK_SIZE_MB;
+            }
+
+            if (memoryJson.HasMember("swap-mb")) {
+                memorySwapMb = Ctx::getJsonFieldU64(configFileName, memoryJson, "swap-mb");
+                memorySwapMb = (memorySwapMb / Ctx::MEMORY_CHUNK_SIZE_MB) * Ctx::MEMORY_CHUNK_SIZE_MB;
+                if (memorySwapMb > memoryMaxMb - 4)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"swap-mb\" value: " + std::to_string(memorySwapMb) +
+                                                 ", expected maximum \"max-mb\"-1 value (" + std::to_string(memoryMaxMb - 4) + ")");
+            }
+
+            if (memoryJson.HasMember("read-buffer-min-mb")) {
+                memoryReadBufferMinMb = Ctx::getJsonFieldU64(configFileName, memoryJson, "read-buffer-min-mb");
+                memoryReadBufferMinMb = (memoryReadBufferMinMb / Ctx::MEMORY_CHUNK_SIZE_MB) * Ctx::MEMORY_CHUNK_SIZE_MB;
+                if (memoryReadBufferMinMb > memoryMaxMb)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"read-buffer-min-mb\" value: " +
+                                                 std::to_string(memoryReadBufferMaxMb) +
+                                                 ", expected: not greater than \"max-mb\" value (" + std::to_string(memoryMaxMb) + ")");
+                if (memoryReadBufferMinMb < 4)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"read-buffer-min-mb\" value: " +
+                                                 std::to_string(memoryReadBufferMaxMb) + ", expected: at least: 4");
+            }
+
+            if (memoryJson.HasMember("read-buffer-max-mb")) {
+                memoryReadBufferMaxMb = Ctx::getJsonFieldU64(configFileName, memoryJson, "read-buffer-max-mb");
+                memoryReadBufferMaxMb = (memoryReadBufferMaxMb / Ctx::MEMORY_CHUNK_SIZE_MB) * Ctx::MEMORY_CHUNK_SIZE_MB;
+                if (memoryReadBufferMaxMb > memoryMaxMb)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"read-buffer-max-mb\" value: " +
+                                                 std::to_string(memoryReadBufferMaxMb) +
+                                                 ", expected: not greater than \"max-mb\" value (" + std::to_string(memoryMaxMb) + ")");
+                if (memoryReadBufferMaxMb < memoryReadBufferMinMb)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"read-buffer-max-mb\" value: " +
+                                                 std::to_string(memoryReadBufferMaxMb) + ", expected: at least: \"read-buffer-min-mb\" value (" +
+                                                 std::to_string(memoryReadBufferMinMb) + ")");
+            }
+
+            if (memoryJson.HasMember("write-buffer-min-mb")) {
+                memoryWriteBufferMinMb = Ctx::getJsonFieldU64(configFileName, memoryJson, "write-buffer-min-mb");
+                memoryWriteBufferMinMb = (memoryWriteBufferMinMb / Ctx::MEMORY_CHUNK_SIZE_MB) * Ctx::MEMORY_CHUNK_SIZE_MB;
+                if (memoryWriteBufferMinMb > memoryMaxMb)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"write-buffer-min-mb\" value: " +
+                                                 std::to_string(memoryWriteBufferMinMb) +
+                                                 ", expected: not greater than \"max-mb\" value (" + std::to_string(memoryMaxMb) + ")");
+                if (memoryWriteBufferMinMb < 4)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"write-buffer-min-mb\" value: " +
+                                                 std::to_string(memoryWriteBufferMinMb) + ", expected: at least: 4");
+            }
+
+            if (memoryJson.HasMember("write-buffer-max-mb")) {
+                memoryWriteBufferMaxMb = Ctx::getJsonFieldU64(configFileName, memoryJson, "write-buffer-max-mb");
+                memoryWriteBufferMaxMb = (memoryWriteBufferMaxMb / Ctx::MEMORY_CHUNK_SIZE_MB) * Ctx::MEMORY_CHUNK_SIZE_MB;
+                if (memoryWriteBufferMaxMb > memoryMaxMb)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"write-buffer-max-mb\" value: " +
+                                                 std::to_string(memoryWriteBufferMaxMb) +
+                                                 ", expected: not greater than \"max-mb\" value (" + std::to_string(memoryMaxMb) + ")");
+                if (memoryWriteBufferMaxMb < memoryWriteBufferMinMb)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"write-buffer-max-mb\" value: " +
+                                                 std::to_string(memoryWriteBufferMaxMb) + ", expected: at least: \"write-buffer-min-mb\" value (" +
+                                                 std::to_string(memoryWriteBufferMinMb) + ")");
+            }
+
+            if (memoryJson.HasMember("swap-path") && memorySwapMb > 0)
+                memorySwapPath = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, memoryJson, "swap-path");
+
+            if (memoryUnswapBufferMinMb + memoryReadBufferMinMb + memoryWriteBufferMinMb + 4 > memoryMaxMb)
+                throw ConfigurationException(30001, R"(bad JSON, invalid "unswap-buffer-min-mb" + "read-buffer-min-mb" + "write-buffer-min-mb" + 4 ()" +
+                                             std::to_string(memoryUnswapBufferMinMb) + " + " + std::to_string(memoryReadBufferMinMb) +
+                                             " + " + std::to_string(memoryWriteBufferMinMb) + " + 4) is greater than \"max-mb\" value (" +
+                                             std::to_string(memoryMaxMb) + ")");
         }
 
-        //optional
-        uint64_t dumpRawData = 0;
-        if (document.HasMember("dump-raw-data")) {
-            const Value& dumpRawDataJSON = document["dump-raw-data"];
-            dumpRawData = dumpRawDataJSON.GetUint64();
-        }
+        // MEMORY MANAGER
+        ctx->initialize(memoryMinMb, memoryMaxMb, memoryReadBufferMaxMb, memoryReadBufferMinMb, memorySwapMb, memoryUnswapBufferMinMb,
+                        memoryWriteBufferMaxMb, memoryWriteBufferMinMb);
 
-        //optional
-        uint64_t redoReadSleep = 10000;
-        if (document.HasMember("redo-read-sleep")) {
-            const Value& redoReadSleepJSON = document["redo-read-sleep"];
-            redoReadSleep = redoReadSleepJSON.GetUint();
-        }
+        // METRICS
+        if (document.HasMember("metrics")) {
+            const rapidjson::Value& metricsJson = Ctx::getJsonFieldO(configFileName, document, "metrics");
 
-        //optional
-        uint32_t checkpointInterval = 10;
-        if (document.HasMember("checkpoint-interval")) {
-            const Value& checkpointIntervalJSON = document["checkpoint-interval"];
-            checkpointInterval = checkpointIntervalJSON.GetUint64();
-        }
+            if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                static const std::vector<std::string> metricsNames{
+                    "bind",
+                    "tag-names",
+                    "type"
+                };
+                Ctx::checkJsonFields(configFileName, metricsJson, metricsNames);
+            }
 
-        //optional
-        uint64_t redoBufferSize = 65536;
-        if (document.HasMember("redo-buffer-size")) {
-            const Value& redoBufferSizeJSON = document["redo-buffer-size"];
-            redoBufferSize = redoBufferSizeJSON.GetUint64();
-        }
-        if (redoBufferSize == 0 || redoBufferSize > 1048576)
-            redoBufferSize = 1048576;
+            if (metricsJson.HasMember("type")) {
+                const std::string metricsType = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, metricsJson, "type");
+                Metrics::TAG_NAMES tagNames = Metrics::TAG_NAMES::NONE;
 
-        const Value& redoBuffersJSON = getJSONfield(fileName, document, "redo-buffer-mb");
-        uint64_t redoBuffers = redoBuffersJSON.GetUint64() * (1048576 / redoBufferSize);
+                if (metricsJson.HasMember("tag-names")) {
+                    const std::string tagNamesStr = Ctx::getJsonFieldS(configFileName, Ctx::JSON_TOPIC_LENGTH, metricsJson, "tag-names");
 
-        const Value& outputBufferSizeJSON = getJSONfield(fileName, document, "output-buffer-mb");
-        uint64_t outputBufferSize = outputBufferSizeJSON.GetUint64() * 1048576;
-
-        //optional
-        uint64_t maxConcurrentTransactions = 65536;
-        if (document.HasMember("max-concurrent-transactions")) {
-            const Value& maxConcurrentTransactionsJSON = document["max-concurrent-transactions"];
-            maxConcurrentTransactions = maxConcurrentTransactionsJSON.GetUint64();
-        }
-
-        //iterate through sources
-        const Value& sources = getJSONfield(fileName, document, "sources");
-        if (!sources.IsArray())
-            throw ConfigurationException("bad JSON, sources should be an array");
-
-        for (SizeType i = 0; i < sources.Size(); ++i) {
-            const Value& source = sources[i];
-            const Value& type = getJSONfield(fileName, source, "type");
-
-            if (strcmp("ORACLE", type.GetString()) == 0) {
-                const Value& alias = getJSONfield(fileName, source, "alias");
-
-                uint64_t flags = 0;
-                if (source.HasMember("flags")) {
-                    const Value& flagsJSON = source["flags"];
-                    flags = flagsJSON.GetUint64();
+                    if (tagNamesStr == "none")
+                        tagNames = Metrics::TAG_NAMES::NONE;
+                    else if (tagNamesStr == "filter")
+                        tagNames = Metrics::TAG_NAMES::FILTER;
+                    else if (tagNamesStr == "sys")
+                        tagNames = Metrics::TAG_NAMES::SYS;
+                    else if (tagNamesStr == "all")
+                        tagNames = static_cast<Metrics::TAG_NAMES>(static_cast<uint>(Metrics::TAG_NAMES::FILTER) |
+                            static_cast<uint>(Metrics::TAG_NAMES::SYS));
+                    else
+                        throw ConfigurationException(30001, "bad JSON, invalid \"tag-names\" value: " + tagNamesStr +
+                                                     R"(, expected: one of {"all", "filter", "none", "sys"})");
                 }
 
-                uint64_t mode = MODE_ONLINE;
-                if (source.HasMember("mode")) {
-                    const Value& modeJSON = source["mode"];
-                    if (strncmp(modeJSON.GetString(),"offline", 7) == 0)
-                        mode = MODE_OFFLINE;
-                    else if (strncmp(modeJSON.GetString(),"archivelog", 10) == 0)
-                        mode = MODE_ARCHIVELOG;
-                }
+                if (metricsType == "prometheus") {
+#ifdef LINK_LIBRARY_PROMETHEUS
+                    const std::string prometheusBind = Ctx::getJsonFieldS(configFileName, Ctx::JSON_TOPIC_LENGTH, metricsJson, "bind");
 
-#ifndef ONLINE_MODEIMPL_OCCI
-                if (mode == MODE_ONLINE)
-                    throw ConfigurationException("online mode is not compiled, exiting");
-#endif /* ONLINE_MODEIMPL_OCCI */
+                    ctx->metrics = new MetricsPrometheus(tagNames, prometheusBind);
+                    ctx->metrics->initialize(ctx);
+                    ctx->metrics->emitServiceStateInitializing(1);
 
-                //optional
-                uint64_t disableChecks = 0;
-                if (source.HasMember("disable-checks")) {
-                    const Value& disableChecksJSON = source["disable-checks"];
-                    disableChecks = disableChecksJSON.GetUint64();
-                }
-
-                const Value& name = getJSONfield(fileName, source, "name");
-                cout << "Adding source: " << name.GetString() << endl;
-
-                CommandBuffer *commandBuffer = new CommandBuffer(outputBufferSize);
-                buffers.push_back(commandBuffer);
-                if (commandBuffer == nullptr)
-                    throw MemoryException("main.1", sizeof(CommandBuffer));
-
-                if (mode == MODE_ONLINE) {
-                    const Value& user = getJSONfield(fileName, source, "user");
-                    const Value& password = getJSONfield(fileName, source, "password");
-                    const Value& server = getJSONfield(fileName, source, "server");
-
-                    oracleAnalyser = new OracleAnalyser(commandBuffer, alias.GetString(), name.GetString(), user.GetString(),
-                            password.GetString(), server.GetString(), trace, trace2, dumpRedoLog, dumpRawData, flags, mode, disableChecks,
-                            redoReadSleep, checkpointInterval, redoBuffers, redoBufferSize, maxConcurrentTransactions);
-                    if (oracleAnalyser == nullptr)
-                        throw MemoryException("main.2", sizeof(OracleAnalyser));
+#else
+                    throw ConfigurationException(30001, "bad JSON, invalid \"type\" value: \"" + metricsType +
+                                                 "\", expected: not \"prometheus\" since the code is not compiled");
+#endif /*LINK_LIBRARY_PROMETHEUS*/
                 } else {
-                    oracleAnalyser = new OracleAnalyser(commandBuffer, alias.GetString(), name.GetString(), "",
-                            "", "", trace, trace2, dumpRedoLog, dumpRawData, flags, mode, disableChecks,
-                            redoReadSleep, checkpointInterval, redoBuffers, redoBufferSize, maxConcurrentTransactions);
-                    if (oracleAnalyser == nullptr)
-                        throw MemoryException("main.3", sizeof(OracleAnalyser));
+                    throw ConfigurationException(30001, R"(bad JSON, invalid "type" value: ")" + metricsType + R"(", expected: one of {"prometheus"})");
                 }
-
-                //optional
-                if (source.HasMember("path-mapping")) {
-                    const Value& pathMapping = source["path-mapping"];
-                    if (!pathMapping.IsArray())
-                        throw ConfigurationException("bad JSON, path-mapping should be array");
-                    if ((pathMapping.Size() % 2) != 0)
-                        throw ConfigurationException("path-mapping should contain pairs of elements");
-
-                    for (SizeType j = 0; j < pathMapping.Size() / 2; ++j) {
-                        const Value& sourceMapping = pathMapping[j * 2];
-                        const Value& targetMapping = pathMapping[j * 2 + 1];
-                        oracleAnalyser->addPathMapping(sourceMapping.GetString(), targetMapping.GetString());
-                    }
-                }
-
-                commandBuffer->setOracleAnalyser(oracleAnalyser);
-
-                if (mode == MODE_ONLINE) {
-                    oracleAnalyser->initializeOnlineMode();
-
-                    string keysStr("");
-                    vector<string> keys;
-                    if (source.HasMember("event-table")) {
-                        const Value& eventtable = source["event-table"];
-                        oracleAnalyser->addTable(eventtable.GetString(), keys, keysStr, 1);
-                    }
-
-                    const Value& tables = getJSONfield(fileName, source, "tables");
-                    if (!tables.IsArray())
-                        throw ConfigurationException("bad JSON, tables should be array");
-
-                    for (SizeType j = 0; j < tables.Size(); ++j) {
-                        const Value& table = getJSONfield(fileName, tables[j], "table");
-
-                        if (tables[j].HasMember("key")) {
-                            const Value& key = tables[j]["key"];
-                            keysStr = key.GetString();
-                            stringstream keyStream(keysStr);
-
-                            while (keyStream.good()) {
-                                string keyCol, keyCol2;
-                                getline(keyStream, keyCol, ',' );
-                                keyCol.erase(remove(keyCol.begin(), keyCol.end(), ' '), keyCol.end());
-                                transform(keyCol.begin(), keyCol.end(),keyCol.begin(), ::toupper);
-                                keys.push_back(keyCol);
-                            }
-                        } else
-                            keysStr = "";
-                        oracleAnalyser->addTable(table.GetString(), keys, keysStr, 0);
-                        keys.clear();
-                    }
-
-                    oracleAnalyser->writeSchema();
-                } else {
-                    if (!oracleAnalyser->readSchema())
-                        throw ConfigurationException("can't read schema from <database>-schema.json");
-                }
-
-                if (pthread_create(&oracleAnalyser->pthread, nullptr, &OracleAnalyser::runStatic, (void*)oracleAnalyser))
-                    throw ConfigurationException("error spawning thread");
-
-                analysers.push_back(oracleAnalyser);
-                oracleAnalyser = nullptr;
             }
         }
 
-        //iterate through targets
-        const Value& targets = getJSONfield(fileName, document, "targets");
-        if (!targets.IsArray())
-            throw ConfigurationException("bad JSON, targets should be array");
-        for (SizeType i = 0; i < targets.Size(); ++i) {
-            const Value& target = targets[i];
-            const Value& type = getJSONfield(fileName, target, "type");
+        // STATE
+        uint64_t stateType = State::TYPE_DISK;
+        std::string statePath = "checkpoint";
 
-            if (strcmp("KAFKA", type.GetString()) == 0) {
-                const Value& alias = getJSONfield(fileName, target, "alias");
-                const Value& brokers = getJSONfield(fileName, target, "brokers");
-                const Value& source = getJSONfield(fileName, target, "source");
-                const Value& format = getJSONfield(fileName, target, "format");
+        if (document.HasMember("state")) {
+            const rapidjson::Value& stateJson = Ctx::getJsonFieldO(configFileName, document, "state");
 
-                const Value& streamJSON = getJSONfield(fileName, format, "stream");
-                uint64_t stream = 0;
-                if (strcmp("JSON", streamJSON.GetString()) == 0)
-                    stream = STREAM_JSON;
-                else if (strcmp("DBZ-JSON", streamJSON.GetString()) == 0)
-                    stream = STREAM_DBZ_JSON;
-                else
-                    throw ConfigurationException("bad JSON, invalid stream type");
+            if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                static const std::vector<std::string> stateNames{
+                    "interval-mb",
+                    "interval-s",
+                    "keep-checkpoints",
+                    "path",
+                    "schema-force-interval",
+                    "type"
+                };
+                Ctx::checkJsonFields(configFileName, stateJson, stateNames);
+            }
 
-                const Value& topic = getJSONfield(fileName, format, "topic");
+            if (stateJson.HasMember("type")) {
+                const std::string stateTypeStr = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, stateJson, "type");
+                if (stateTypeStr == "disk") {
+                    stateType = State::TYPE_DISK;
+                    if (stateJson.HasMember("path"))
+                        statePath = Ctx::getJsonFieldS(configFileName, Ctx::MAX_PATH_LENGTH, stateJson, "path");
+                } else
+                    throw ConfigurationException(30001, std::string("bad JSON, invalid \"type\" value: ") + stateTypeStr + ", expected: one of {\"disk\"}");
+            }
 
-                //optional
-                uint64_t metadata = 0;
-                if (format.HasMember("metadata")) {
-                    const Value& metadataJSON = format["metadata"];
-                    metadata = metadataJSON.GetUint64();
+            if (stateJson.HasMember("interval-s"))
+                ctx->checkpointIntervalS = Ctx::getJsonFieldU64(configFileName, stateJson, "interval-s");
+
+            if (stateJson.HasMember("interval-mb"))
+                ctx->checkpointIntervalMb = Ctx::getJsonFieldU64(configFileName, stateJson, "interval-mb");
+
+            if (stateJson.HasMember("keep-checkpoints"))
+                ctx->checkpointKeep = Ctx::getJsonFieldU64(configFileName, stateJson, "keep-checkpoints");
+
+            if (stateJson.HasMember("schema-force-interval"))
+                ctx->schemaForceInterval = Ctx::getJsonFieldU64(configFileName, stateJson, "schema-force-interval");
+        }
+
+        // Iterate through sources
+        const rapidjson::Value& sourceArrayJson = Ctx::getJsonFieldA(configFileName, document, "source");
+        if (sourceArrayJson.Size() != 1) {
+            throw ConfigurationException(30001, "bad JSON, invalid \"source\" value: " + std::to_string(sourceArrayJson.Size()) +
+                                         " elements, expected: 1 element");
+        }
+
+        for (rapidjson::SizeType j = 0; j < sourceArrayJson.Size(); ++j) {
+            const rapidjson::Value& sourceJson = Ctx::getJsonFieldO(configFileName, sourceArrayJson, "source", j);
+
+            if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                static const std::vector<std::string> sourceNames{
+                    "alias",
+                    "arch",
+                    "arch-read-sleep-us",
+                    "arch-read-tries",
+                    "debug",
+                    "filter",
+                    "flags",
+                    "format",
+                    "memory",
+                    "name",
+                    "reader",
+                    "redo-read-sleep-us",
+                    "redo-verify-delay-us",
+                    "refresh-interval-us",
+                    "state",
+                    "transaction-max-mb"
+                };
+                Ctx::checkJsonFields(configFileName, sourceJson, sourceNames);
+            }
+
+            const std::string alias = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, sourceJson, "alias");
+            ctx->info(0, "adding source: " + alias);
+
+            const std::string name = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, sourceJson, "name");
+            const rapidjson::Value& readerJson = Ctx::getJsonFieldO(configFileName, sourceJson, "reader");
+
+            if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                static const std::vector<std::string> readerNames {
+                    "db-timezone",
+                    "disable-checks",
+                    "host-timezone",
+                    "log-archive-format",
+                    "log-timezone",
+                    "password",
+                    "path-mapping",
+                    "redo-copy-path",
+                    "redo-log",
+                    "server",
+                    "start-scn",
+                    "start-seq",
+                    "start-time",
+                    "start-time-rel",
+                    "type",
+                    "user"
+                };
+                Ctx::checkJsonFields(configFileName, readerJson, readerNames);
+            }
+
+            if (sourceJson.HasMember("flags")) {
+                ctx->flags = Ctx::getJsonFieldU64(configFileName, sourceJson, "flags");
+                if (ctx->flags > 524287)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"flags\" value: " + std::to_string(ctx->flags) +
+                                                 ", expected: one of {0 .. 524287}");
+                if (ctx->isFlagSet(Ctx::REDO_FLAGS::DIRECT_DISABLE))
+                    ctx->redoVerifyDelayUs = 500000;
+            }
+
+            if (readerJson.HasMember("disable-checks")) {
+                ctx->disableChecks = Ctx::getJsonFieldU64(configFileName, readerJson, "disable-checks");
+                if (ctx->disableChecks > 15)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"disable-checks\" value: " +
+                                                 std::to_string(ctx->disableChecks) + ", expected: one of {0 .. 15}");
+            }
+
+            Scn startScn = Scn::none();
+            if (readerJson.HasMember("start-scn"))
+                startScn = Ctx::getJsonFieldU64(configFileName, readerJson, "start-scn");
+
+            Seq startSequence = Seq::none();
+            if (readerJson.HasMember("start-seq"))
+                startSequence = Ctx::getJsonFieldU32(configFileName, readerJson, "start-seq");
+
+            uint64_t startTimeRel = 0;
+            if (readerJson.HasMember("start-time-rel")) {
+                startTimeRel = Ctx::getJsonFieldU64(configFileName, readerJson, "start-time-rel");
+                if (startScn != Scn::none())
+                    throw ConfigurationException(30001, "bad JSON, invalid \"start-time-rel\" value: " + std::to_string(startTimeRel) +
+                                                 ", expected: unset when \"start-scn\" is set (" + startScn.toString() + ")");
+            }
+
+            std::string startTime;
+            if (readerJson.HasMember("start-time")) {
+                startTime = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, readerJson, "start-time");
+                if (startScn != Scn::none())
+                    throw ConfigurationException(30001, "bad JSON, invalid \"start-time\" value: " + startTime +
+                                                 ", expected: unset when \"start-scn\" is set (" + startScn.toString() + ")");
+                if (startTimeRel > 0)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"start-time\" value: " + startTime +
+                                                 ", expected: unset when \"start-time-rel\" is set (" + std::to_string(startTimeRel) + ")");
+            }
+
+            // DEBUG
+            std::string debugOwner;
+            std::string debugTable;
+
+            if (sourceJson.HasMember("debug")) {
+                const rapidjson::Value& debugJson = Ctx::getJsonFieldO(configFileName, sourceJson, "debug");
+
+                if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                    static const std::vector<std::string> debugNames{
+                        "owner",
+                        "stop-checkpoints",
+                        "stop-log-switches",
+                        "stop-transactions",
+                        "table"
+                    };
+                    Ctx::checkJsonFields(configFileName, debugJson, debugNames);
                 }
 
-                //optional
-                uint64_t singleDml = 0;
-                if (format.HasMember("single-dml")) {
-                    const Value& singleDmlJSON = format["single-dml"];
-                    singleDml = singleDmlJSON.GetUint64();
+                if (debugJson.HasMember("stop-log-switches")) {
+                    ctx->stopLogSwitches = Ctx::getJsonFieldU64(configFileName, debugJson, "stop-log-switches");
+                    ctx->info(0, "will shutdown after " + std::to_string(ctx->stopLogSwitches) + " log switches");
                 }
 
-                //optional
-                uint64_t showColumns = 0;
-                if (format.HasMember("show-columns")) {
-                    const Value& showColumnsJSON = format["show-columns"];
-                    showColumns = showColumnsJSON.GetUint64();
+                if (debugJson.HasMember("stop-checkpoints")) {
+                    ctx->stopCheckpoints = Ctx::getJsonFieldU64(configFileName, debugJson, "stop-checkpoints");
+                    ctx->info(0, "will shutdown after " + std::to_string(ctx->stopCheckpoints) + " checkpoints");
                 }
 
-                //optional
-                uint64_t test = 0;
-                if (format.HasMember("test")) {
-                    const Value& testJSON = format["test"];
-                    test = testJSON.GetUint64();
+                if (debugJson.HasMember("stop-transactions")) {
+                    ctx->stopTransactions = Ctx::getJsonFieldU64(configFileName, debugJson, "stop-transactions");
+                    ctx->info(0, "will shutdown after " + std::to_string(ctx->stopTransactions) + " transactions");
                 }
 
-                //optional
-                uint64_t timestampFormat = 0;
-                if (format.HasMember("timestamp-format")) {
-                    const Value& timestampFormatJSON = format["timestamp-format"];
-                    timestampFormat = timestampFormatJSON.GetUint64();
+                if (!ctx->isFlagSet(Ctx::REDO_FLAGS::SCHEMALESS) && (debugJson.HasMember("owner") || debugJson.HasMember("table"))) {
+                    debugOwner = Ctx::getJsonFieldS(configFileName, SysUser::NAME_LENGTH, debugJson, "owner");
+                    debugTable = Ctx::getJsonFieldS(configFileName, SysObj::NAME_LENGTH, debugJson, "table");
+                    ctx->info(0, "will shutdown after committed DML in " + debugOwner + "." + debugTable);
+                }
+            }
+
+            if (sourceJson.HasMember("transaction-max-mb")) {
+                const uint64_t transactionMaxMb = Ctx::getJsonFieldU64(configFileName, sourceJson, "transaction-max-mb");
+                if (transactionMaxMb > memoryMaxMb)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"transaction-max-mb\" value: " + std::to_string(transactionMaxMb) +
+                                                 ", expected: smaller than \"max-mb\" (" + std::to_string(memoryMaxMb) + ")");
+                ctx->transactionSizeMax = transactionMaxMb * 1024 * 1024;
+            }
+
+            // METADATA
+            auto* metadata = new Metadata(ctx, locales, name, startScn, startSequence, startTime, startTimeRel);
+            metadatas.push_back(metadata);
+            metadata->resetElements();
+            if (!debugOwner.empty())
+                metadata->users.insert(debugOwner);
+
+            if (!debugOwner.empty() && !debugTable.empty())
+                metadata->addElement(debugOwner, debugTable, DbTable::OPTIONS::DEBUG_TABLE);
+            if (ctx->isFlagSet(Ctx::REDO_FLAGS::ADAPTIVE_SCHEMA))
+                metadata->addElement(".*", ".*", DbTable::OPTIONS::DEFAULT);
+
+            if (stateType == State::TYPE_DISK) {
+                metadata->state = new StateDisk(ctx, statePath);
+                metadata->stateDisk = new StateDisk(ctx, "scripts");
+                metadata->serializer = new SerializerJson();
+            }
+
+            // CHECKPOINT
+            auto* checkpoint = new Checkpoint(ctx, metadata, alias + "-checkpoint", configFileName, configFileStat.st_mtime);
+            checkpoints.push_back(checkpoint);
+            ctx->spawnThread(checkpoint);
+
+            // MEMORY MANAGER
+            auto* memoryManager = new MemoryManager(ctx, alias + "-memory-manager", memorySwapPath);
+            memoryManager->initialize();
+            memoryManagers.push_back(memoryManager);
+            ctx->spawnThread(memoryManager);
+
+            // TRANSACTION BUFFER
+            auto* transactionBuffer = new TransactionBuffer(ctx);
+            transactionBuffers.push_back(transactionBuffer);
+
+            // FORMAT
+            const rapidjson::Value& formatJson = Ctx::getJsonFieldO(configFileName, sourceJson, "format");
+
+            if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                static const std::vector<std::string> formatNames{
+                    "attributes",
+                    "char",
+                    "column",
+                    "db",
+                    "flush-buffer",
+                    "interval-dts",
+                    "interval-ytm",
+                    "message",
+                    "rid",
+                    "redo-thread",
+                    "schema",
+                    "scn",
+                    "scn-type",
+                    "timestamp",
+                    "timestamp-metadata",
+                    "timestamp-type",
+                    "timestamp-tz",
+                    "type",
+                    "unknown",
+                    "unknown-type",
+                    "user-type",
+                    "xid"
+                };
+                Ctx::checkJsonFields(configFileName, formatJson, formatNames);
+            }
+
+            Format::ATTRIBUTES_FORMAT attributesFormat = Format::ATTRIBUTES_FORMAT::DEFAULT;
+            Format::CHAR_FORMAT charFormat = Format::CHAR_FORMAT::UTF8;
+            Format::COLUMN_FORMAT columnFormat = Format::COLUMN_FORMAT::CHANGED;
+            Format::DB_FORMAT dbFormat = Format::DB_FORMAT::DEFAULT;
+            Format::INTERVAL_DTS_FORMAT intervalDtsFormat = Format::INTERVAL_DTS_FORMAT::UNIX_NANO;
+            Format::INTERVAL_YTM_FORMAT intervalYtmFormat = Format::INTERVAL_YTM_FORMAT::MONTHS;
+            Format::MESSAGE_FORMAT messageFormat = Format::MESSAGE_FORMAT::DEFAULT;
+            Format::REDO_THREAD_FORMAT redoThreadFormat = Format::REDO_THREAD_FORMAT::SKIP;
+            Format::RID_FORMAT ridFormat = Format::RID_FORMAT::SKIP;
+            Format::SCHEMA_FORMAT schemaFormat = Format::SCHEMA_FORMAT::DEFAULT;
+            Format::SCN_FORMAT scnFormat = Format::SCN_FORMAT::NUMERIC;
+            Format::SCN_TYPE scnType = Format::SCN_TYPE::DEFAULT;
+            Format::TIMESTAMP_FORMAT timestampFormat = Format::TIMESTAMP_FORMAT::UNIX_NANO;
+            Format::TIMESTAMP_FORMAT timestampMetadataFormat = Format::TIMESTAMP_FORMAT::UNIX_NANO;
+            Format::TIMESTAMP_TYPE timestampType = Format::TIMESTAMP_TYPE::DEFAULT;
+            Format::TIMESTAMP_TZ_FORMAT timestampTzFormat = Format::TIMESTAMP_TZ_FORMAT::UNIX_NANO_STRING;
+            Format::UNKNOWN_FORMAT unknownFormat = Format::UNKNOWN_FORMAT::QUESTION_MARK;
+            Format::UNKNOWN_TYPE unknownType = Format::UNKNOWN_TYPE::HIDE;
+            Format::USER_TYPE userType = Format::USER_TYPE::DEFAULT;
+            Format::XID_FORMAT xidFormat = Format::XID_FORMAT::TEXT_HEX;
+
+            const std::string formatType = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, formatJson, "type");
+            if (formatType == "debezium") {
+                columnFormat = Format::COLUMN_FORMAT::FULL_UPD;
+                dbFormat = Format::DB_FORMAT::ALL;
+                intervalDtsFormat = Format::INTERVAL_DTS_FORMAT::ISO8601_COMMA;
+                intervalYtmFormat = Format::INTERVAL_YTM_FORMAT::STRING_YM_DASH;
+                messageFormat = Format::MESSAGE_FORMAT::ADD_SEQUENCES;
+                redoThreadFormat = Format::REDO_THREAD_FORMAT::TEXT;
+                ridFormat = Format::RID_FORMAT::TEXT;
+                schemaFormat = Format::SCHEMA_FORMAT::ALL;
+                scnType = Format::SCN_TYPE::DEBEZIUM;
+                timestampMetadataFormat = Format::TIMESTAMP_FORMAT::UNIX_MILLI;
+                timestampType = Format::TIMESTAMP_TYPE::DEBEZIUM;
+                userType = Format::USER_TYPE::DEBEZIUM;
+                xidFormat = Format::XID_FORMAT::TEXT_REVERSED;
+            }
+
+            if (formatJson.HasMember("db")) {
+                const uint val = Ctx::getJsonFieldU64(configFileName, formatJson, "db");
+                if (val > 3)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"db\" value: " + std::to_string(val) + ", expected: one of {0 .. 3}");
+                dbFormat = static_cast<Format::DB_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("attributes")) {
+                const uint val = Ctx::getJsonFieldU64(configFileName, formatJson, "attributes");
+                if (val > 7)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"attributes\" value: " + std::to_string(val) + ", expected: one of {0 .. 7}");
+                attributesFormat = static_cast<Format::ATTRIBUTES_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("interval-dts")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "interval-dts");
+                if (val > 10)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"interval-dts\" value: " + std::to_string(val) + ", expected: one of {0 .. 10}");
+                intervalDtsFormat = static_cast<Format::INTERVAL_DTS_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("interval-ytm")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "interval-ytm");
+                if (val > 4)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"interval-ytm\" value: " + std::to_string(val) + ", expected: one of {0 .. 4}");
+                intervalYtmFormat = static_cast<Format::INTERVAL_YTM_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("message")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "message");
+                if (val > 31)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"message\" value: " + std::to_string(val) + ", expected: one of {0 .. 31}");
+                if ((val & static_cast<uint>(Format::MESSAGE_FORMAT::FULL)) != 0 &&
+                        (val & (static_cast<uint>(Format::MESSAGE_FORMAT::SKIP_BEGIN) |
+                        static_cast<uint>(Format::MESSAGE_FORMAT::SKIP_COMMIT))) != 0)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"message\" value: " + std::to_string(val) +
+                                                 ", expected: BEGIN/COMMIT flag is unset (" +
+                                                 std::to_string(static_cast<uint>(Format::MESSAGE_FORMAT::SKIP_BEGIN)) +
+                                                 "/" + std::to_string(static_cast<uint>(Format::MESSAGE_FORMAT::SKIP_COMMIT)) +
+                                                 ") together with FULL mode (" +
+                                                 std::to_string(static_cast<uint>(Format::MESSAGE_FORMAT::FULL)) + ")");
+                messageFormat = static_cast<Format::MESSAGE_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("rid")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "rid");
+                if (val > 1)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"rid\" value: " + std::to_string(val) + ", expected: one of {0, 1}");
+                ridFormat = static_cast<Format::RID_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("redo-thread")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "redo-thread");
+                if (val > 1)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"redo-thread\" value: " + std::to_string(val) + ", expected: one of {0 .. 1}");
+                redoThreadFormat = static_cast<Format::REDO_THREAD_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("xid")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "xid");
+                if (val > 3)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"xid\" value: " + std::to_string(val) + ", expected: one of {0 .. 3}");
+                xidFormat = static_cast<Format::XID_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("timestamp")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "timestamp");
+                if (val > 15)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"timestamp\" value: " + std::to_string(val) + ", expected: one of {0 .. 15}");
+                timestampFormat = static_cast<Format::TIMESTAMP_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("timestamp-metadata")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "timestamp-metadata");
+                if (val > 15)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"timestamp-metadata\" value: " + std::to_string(val) + ", expected: one of {0 .. 15}");
+                timestampMetadataFormat = static_cast<Format::TIMESTAMP_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("timestamp-tz")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "timestamp-tz");
+                if (val > 11)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"timestamp-tz\" value: " + std::to_string(val) + ", expected: one of {0 .. 11}");
+                timestampTzFormat = static_cast<Format::TIMESTAMP_TZ_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("timestamp-type")) {
+                const uint val = Ctx::getJsonFieldU64(configFileName, formatJson, "timestamp-type");
+                if (val > 15)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"timestamp-type\" value: " + std::to_string(val) + ", expected: one of {0, 15}");
+                timestampType = static_cast<Format::TIMESTAMP_TYPE>(val);
+            }
+
+            if (formatJson.HasMember("user-type")) {
+                const uint val = Ctx::getJsonFieldU64(configFileName, formatJson, "user-type");
+                if (val > 15)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"user-type\" value: " + std::to_string(val) + ", expected: one of {0, 15}");
+                userType = static_cast<Format::USER_TYPE>(val);
+            }
+
+            if (formatJson.HasMember("char")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "char");
+                if (val > 3)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"char\" value: " + std::to_string(val) + ", expected: one of {0 .. 3}");
+                charFormat = static_cast<Format::CHAR_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("scn")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "scn");
+                if (val > 1)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"scn\" value: " + std::to_string(val) + ", expected: one of {0, 1}");
+                scnFormat = static_cast<Format::SCN_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("scn-type")) {
+                const uint val = Ctx::getJsonFieldU64(configFileName, formatJson, "scn-type");
+                if (val > 15)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"scn-type\" value: " + std::to_string(val) + ", expected: one of {0, 15}");
+                scnType = static_cast<Format::SCN_TYPE>(val);
+            }
+
+            if (formatJson.HasMember("unknown")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "unknown");
+                if (val > 1)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"unknown\" value: " + std::to_string(val) + ", expected: one of {0, 1}");
+                unknownFormat = static_cast<Format::UNKNOWN_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("schema")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "schema");
+                if (val > 7)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"schema\" value: " + std::to_string(val) + ", expected: one of {0 .. 7}");
+                schemaFormat = static_cast<Format::SCHEMA_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("column")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "column");
+                if (val > 2)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"column\" value: " + std::to_string(val) + ", expected: one of {0 .. 2}");
+
+                if (ctx->isFlagSet(Ctx::REDO_FLAGS::SCHEMALESS) && val != 0)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"column\" value: " + std::to_string(val) +
+                                                 ", expected: not used when flags has set schemaless mode (flags: " + std::to_string(ctx->flags) + ")");
+                columnFormat = static_cast<Format::COLUMN_FORMAT>(val);
+            }
+
+            if (formatJson.HasMember("unknown-type")) {
+                const uint val = Ctx::getJsonFieldU(configFileName, formatJson, "unknown-type");
+                if (val > 1)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"unknown-type\" value: " + std::to_string(val) + ", expected: one of {0, 1}");
+                unknownType = static_cast<Format::UNKNOWN_TYPE>(val);
+            }
+
+            uint64_t flushBuffer = 1048576;
+            if (formatJson.HasMember("flush-buffer"))
+                flushBuffer = Ctx::getJsonFieldU64(configFileName, formatJson, "flush-buffer");
+
+
+            Builder* builder;
+            Format format(dbFormat, attributesFormat, intervalDtsFormat, intervalYtmFormat, messageFormat, ridFormat, redoThreadFormat, xidFormat,
+                timestampFormat, timestampMetadataFormat, timestampTzFormat, timestampType, charFormat, scnFormat, scnType, unknownFormat,
+                schemaFormat, columnFormat, unknownType, userType);
+            if (formatType == "json" || formatType == "debezium") {
+                builder = new BuilderJson(ctx, locales, metadata, format, flushBuffer);
+            } else if (formatType == "protobuf") {
+#ifdef LINK_LIBRARY_PROTOBUF
+                builder = new BuilderProtobuf(ctx, locales, metadata, format, flushBuffer);
+#else
+                throw ConfigurationException(30001, "bad JSON, invalid \"format\" value: " + formatType +
+                                             ", expected: not \"protobuf\" since the code is not compiled");
+#endif /* LINK_LIBRARY_PROTOBUF */
+            } else
+                throw ConfigurationException(30001, "bad JSON, invalid \"format\" value: " + formatType + R"(, expected: "protobuf", "json" or "debezium")");
+            builders.push_back(builder);
+
+            // READER
+            const std::string readerType = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, readerJson, "type");
+            void(*archGetLog)(Replicator * replicator) = Replicator::archGetLogPath;
+
+            if (sourceJson.HasMember("redo-read-sleep-us"))
+                ctx->redoReadSleepUs = Ctx::getJsonFieldU64(configFileName, sourceJson, "redo-read-sleep-us");
+
+            if (sourceJson.HasMember("arch-read-sleep-us"))
+                ctx->archReadSleepUs = Ctx::getJsonFieldU64(configFileName, sourceJson, "arch-read-sleep-us");
+
+            if (sourceJson.HasMember("arch-read-tries")) {
+                ctx->archReadTries = Ctx::getJsonFieldU(configFileName, sourceJson, "arch-read-tries");
+                if (ctx->archReadTries < 1 || ctx->archReadTries > 1000000000)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"arch-read-tries\" value: " +
+                                                 std::to_string(ctx->archReadTries) + ", expected: one of: {1 .. 1000000000}");
+            }
+
+            if (sourceJson.HasMember("redo-verify-delay-us"))
+                ctx->redoVerifyDelayUs = Ctx::getJsonFieldU64(configFileName, sourceJson, "redo-verify-delay-us");
+
+            if (sourceJson.HasMember("refresh-interval-us"))
+                ctx->refreshIntervalUs = Ctx::getJsonFieldU64(configFileName, sourceJson, "refresh-interval-us");
+
+            if (readerJson.HasMember("redo-copy-path"))
+                ctx->redoCopyPath = Ctx::getJsonFieldS(configFileName, Ctx::MAX_PATH_LENGTH, readerJson, "redo-copy-path");
+
+            if (readerJson.HasMember("db-timezone")) {
+                const std::string dbTimezone = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, readerJson, "db-timezone");
+                if (!Data::parseTimezone(dbTimezone, ctx->dbTimezone))
+                    throw ConfigurationException(30001, "bad JSON, invalid \"db-timezone\" value: " + dbTimezone + ", expected value: {\"+/-HH:MM\"}");
+            }
+
+            if (readerJson.HasMember("host-timezone")) {
+                const std::string hostTimezone = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, readerJson, "host-timezone");
+                if (!Data::parseTimezone(hostTimezone, ctx->hostTimezone))
+                    throw ConfigurationException(30001, "bad JSON, invalid \"host-timezone\" value: " + hostTimezone + ", expected value: {\"+/-HH:MM\"}");
+            }
+
+            if (readerJson.HasMember("log-timezone")) {
+                const std::string logTimezone = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, readerJson, "log-timezone");
+                if (!Data::parseTimezone(logTimezone, ctx->logTimezone))
+                    throw ConfigurationException(30001, "bad JSON, invalid \"log-timezone\" value: " + logTimezone + ", expected value: {\"+/-HH:MM\"}");
+            }
+
+            if (readerType == "online") {
+#ifdef LINK_LIBRARY_OCI
+                const std::string user = Ctx::getJsonFieldS(configFileName, Ctx::JSON_USERNAME_LENGTH, readerJson, "user");
+                const std::string password = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PASSWORD_LENGTH, readerJson, "password");
+                const std::string server = Ctx::getJsonFieldS(configFileName, Ctx::JSON_SERVER_LENGTH, readerJson, "server");
+                bool keepConnection = false;
+
+                if (sourceJson.HasMember("arch")) {
+                    const std::string arch = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, sourceJson, "arch");
+
+                    if (arch == "path")
+                        archGetLog = Replicator::archGetLogPath;
+                    else if (arch == "online") {
+                        archGetLog = ReplicatorOnline::archGetLogOnline;
+                    } else if (arch == "online-keep") {
+                        archGetLog = ReplicatorOnline::archGetLogOnline;
+                        keepConnection = true;
+                    } else
+                        throw ConfigurationException(30001, "bad JSON, invalid \"arch\" value: " + arch +
+                                                     ", expected: one of {\"path\", \"online\", \"online-keep\"}");
+                } else
+                    archGetLog = ReplicatorOnline::archGetLogOnline;
+
+                replicator = new ReplicatorOnline(ctx, archGetLog, builder, metadata, transactionBuffer, alias, name, user, password, server, keepConnection);
+                builder->initialize();
+                replicator->initialize();
+                mainProcessMapping(readerJson);
+#else
+                throw ConfigurationException(30001, "bad JSON, invalid \"type\" value: " + readerType +
+                                             ", expected: not \"online\" since the code is not compiled");
+#endif /*LINK_LIBRARY_OCI*/
+            } else if (readerType == "offline") {
+                replicator = new Replicator(ctx, archGetLog, builder, metadata, transactionBuffer, alias, name);
+                builder->initialize();
+                replicator->initialize();
+                mainProcessMapping(readerJson);
+            } else if (readerType == "batch") {
+                archGetLog = Replicator::archGetLogList;
+                replicator = new ReplicatorBatch(ctx, archGetLog, builder, metadata, transactionBuffer, alias, name);
+                builder->initialize();
+                replicator->initialize();
+
+                const rapidjson::Value& redoLogBatchArrayJson = Ctx::getJsonFieldA(configFileName, readerJson, "redo-log");
+
+                for (rapidjson::SizeType k = 0; k < redoLogBatchArrayJson.Size(); ++k)
+                    replicator->addRedoLogsBatch(Ctx::getJsonFieldS(configFileName, Ctx::MAX_PATH_LENGTH, redoLogBatchArrayJson, "redo-log", k));
+            } else
+                throw ConfigurationException(30001, "bad JSON, invalid \"type\" value: " + readerType + R"(, expected: one of {"online", "offline", "batch"})");
+
+            if (sourceJson.HasMember("filter")) {
+                const rapidjson::Value& filterJson = Ctx::getJsonFieldO(configFileName, sourceJson, "filter");
+
+                if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                    static const std::vector<std::string> filterNames{
+                        "dump-xid",
+                        "separator",
+                        "skip-xid",
+                        "table"
+                    };
+                    Ctx::checkJsonFields(configFileName, filterJson, filterNames);
                 }
 
-                OracleAnalyser *oracleAnalyser = nullptr;
+                std::string separator{","};
+                if (filterJson.HasMember("separator"))
+                    separator = Ctx::getJsonFieldS(configFileName, Ctx::JSON_FORMAT_SEPARATOR_LENGTH, filterJson, "separator");
 
-                for (Thread *analyser : analysers)
-                    if (analyser->alias.compare(source.GetString()) == 0)
-                        oracleAnalyser = (OracleAnalyser*)analyser;
-                if (oracleAnalyser == nullptr)
-                    throw ConfigurationException("bad JSON, unknown alias");
+                if (filterJson.HasMember("table") && !ctx->isFlagSet(Ctx::REDO_FLAGS::SCHEMALESS)) {
+                    const rapidjson::Value& tableArrayJson = Ctx::getJsonFieldA(configFileName, filterJson, "table");
 
-                cout << "Adding target: " << alias.GetString() << endl;
-                kafkaWriter = new KafkaWriter(alias.GetString(), brokers.GetString(), topic.GetString(), oracleAnalyser, trace, trace2,
-                        stream, metadata, singleDml, showColumns, test, timestampFormat);
-                if (kafkaWriter == nullptr)
-                    throw MemoryException("main.4", sizeof(KafkaWriter));
+                    for (rapidjson::SizeType k = 0; k < tableArrayJson.Size(); ++k) {
+                        const rapidjson::Value& tableElementJson = Ctx::getJsonFieldO(configFileName, tableArrayJson, "table", k);
 
-                oracleAnalyser->commandBuffer->writer = kafkaWriter;
-                oracleAnalyser->commandBuffer->test = test;
-                oracleAnalyser->commandBuffer->timestampFormat = timestampFormat;
+                        if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                            static const std::vector<std::string> tableElementNames{
+                                "condition",
+                                "key",
+                                "owner",
+                                "table",
+                                "tag"
+                            };
+                            Ctx::checkJsonFields(configFileName, tableElementJson, tableElementNames);
+                        }
 
-                kafkaWriter->initialize();
-                if (pthread_create(&kafkaWriter->pthread, nullptr, &KafkaWriter::runStatic, (void*)kafkaWriter))
-                    throw ConfigurationException("error spawning thread");
+                        const std::string owner = Ctx::getJsonFieldS(configFileName, SysUser::NAME_LENGTH, tableElementJson, "owner");
+                        const std::string table = Ctx::getJsonFieldS(configFileName, SysObj::NAME_LENGTH, tableElementJson, "table");
+                        SchemaElement* element = metadata->addElement(owner, table, DbTable::OPTIONS::DEFAULT);
 
-                writers.push_back(kafkaWriter);
-                kafkaWriter = nullptr;
+                        metadata->users.insert(owner);
+
+                        if (tableElementJson.HasMember("key")) {
+                            element->key = Ctx::getJsonFieldS(configFileName, Ctx::JSON_KEY_LENGTH, tableElementJson, "key");
+                            element->parseKey(element->key, separator);
+                        }
+
+                        if (tableElementJson.HasMember("condition"))
+                            element->condition = Ctx::getJsonFieldS(configFileName, Ctx::JSON_CONDITION_LENGTH, tableElementJson, "condition");
+
+                        if (tableElementJson.HasMember("tag")) {
+                            element->tag = Ctx::getJsonFieldS(configFileName, Ctx::JSON_TAG_LENGTH, tableElementJson, "tag");
+                            element->parseTag(element->tag, separator);
+                        }
+                    }
+                }
+
+                if (filterJson.HasMember("skip-xid")) {
+                    const rapidjson::Value& skipXidArrayJson = Ctx::getJsonFieldA(configFileName, filterJson, "skip-xid");
+                    for (rapidjson::SizeType k = 0; k < skipXidArrayJson.Size(); ++k) {
+                        const Xid xid(Ctx::getJsonFieldS(configFileName, Ctx::JSON_XID_LENGTH, skipXidArrayJson, "skip-xid", k));
+                        ctx->info(0, "adding XID to skip list: " + xid.toString());
+                        transactionBuffer->skipXidList.insert(xid);
+                    }
+                }
+
+                if (filterJson.HasMember("dump-xid")) {
+                    const rapidjson::Value& dumpXidArrayJson = Ctx::getJsonFieldA(configFileName, filterJson, "dump-xid");
+                    for (rapidjson::SizeType k = 0; k < dumpXidArrayJson.Size(); ++k) {
+                        const Xid xid(Ctx::getJsonFieldS(configFileName, Ctx::JSON_XID_LENGTH, dumpXidArrayJson, "dump-xid", k));
+                        ctx->info(0, "adding XID to dump list: " + xid.toString());
+                        transactionBuffer->dumpXidList.insert(xid);
+                    }
+                }
+            }
+
+            if (readerJson.HasMember("log-archive-format")) {
+                replicator->metadata->logArchiveFormatCustom = true;
+                replicator->metadata->logArchiveFormat = Ctx::getJsonFieldS(configFileName, DbTable::VPARAMETER_LENGTH, readerJson, "log-archive-format");
+            }
+
+            metadata->commitElements();
+            replicators.push_back(replicator);
+            ctx->spawnThread(replicator);
+            replicator = nullptr;
+        }
+
+        // Iterate through targets
+        const rapidjson::Value& targetArrayJson = Ctx::getJsonFieldA(configFileName, document, "target");
+        if (targetArrayJson.Size() != 1) {
+            throw ConfigurationException(30001, "bad JSON, invalid \"target\" value: " + std::to_string(targetArrayJson.Size()) +
+                                         " elements, expected: 1 element");
+        }
+
+        for (rapidjson::SizeType j = 0; j < targetArrayJson.Size(); ++j) {
+            const rapidjson::Value& targetJson = targetArrayJson[j];
+            const std::string alias = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, targetJson, "alias");
+            const std::string source = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, targetJson, "source");
+
+            ctx->info(0, "adding target: " + alias);
+            Replicator* replicator2 = nullptr;
+            for (Replicator* replicatorTmp: replicators)
+                if (replicatorTmp->alias == source)
+                    replicator2 = replicatorTmp;
+            if (replicator2 == nullptr)
+                throw ConfigurationException(30001, "bad JSON, invalid \"source\" value: " + source + ", expected: value used earlier in \"source\" field");
+
+            // Writer
+            Writer* writer;
+            const rapidjson::Value& writerJson = Ctx::getJsonFieldO(configFileName, targetJson, "writer");
+            const std::string writerType = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, writerJson, "type");
+
+            if (!ctx->isDisableChecksSet(Ctx::DISABLE_CHECKS::JSON_TAGS)) {
+                static const std::vector<std::string> writerNames{
+                    "append",
+                    "max-file-size",
+                    "max-message-mb",
+                    "new-line",
+                    "output",
+                    "poll-interval-us",
+                    "properties",
+                    "queue-size",
+                    "timestamp-format",
+                    "topic",
+                    "type",
+                    "uri",
+                    "write-buffer-flush-size"
+                };
+                Ctx::checkJsonFields(configFileName, writerJson, writerNames);
+            }
+
+            if (writerJson.HasMember("poll-interval-us")) {
+                ctx->pollIntervalUs = Ctx::getJsonFieldU64(configFileName, writerJson, "poll-interval-us");
+                if (ctx->pollIntervalUs < 100 || ctx->pollIntervalUs > 3600000000)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"poll-interval-us\" value: " +
+                                                 std::to_string(ctx->pollIntervalUs) + ", expected: one of {100 .. 3600000000}");
+            }
+
+            if (writerJson.HasMember("queue-size")) {
+                ctx->queueSize = Ctx::getJsonFieldU64(configFileName, writerJson, "queue-size");
+                if (ctx->queueSize < 1 || ctx->queueSize > 1000000)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"queue-size\" value: " + std::to_string(ctx->queueSize) +
+                                                 ", expected: one of {1 .. 1000000}");
+            }
+
+            if (writerType == "file") {
+                uint64_t maxFileSize = 0;
+                if (writerJson.HasMember("max-file-size"))
+                    maxFileSize = Ctx::getJsonFieldU64(configFileName, writerJson, "max-file-size");
+
+                std::string fileTimestampFormat = "%F_%T";
+                if (writerJson.HasMember("timestamp-format"))
+                    fileTimestampFormat = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, writerJson, "timestamp-format");
+
+                std::string output;
+                if (writerJson.HasMember("output"))
+                    output = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, writerJson, "output");
+                else if (maxFileSize > 0)
+                    throw ConfigurationException(30001, "bad JSON, invalid \"output\" value: " + output +
+                                                 ", expected: to be set when \"max-file-size\" is set (" + std::to_string(maxFileSize) + ")");
+
+                uint64_t newLine = 1;
+                if (writerJson.HasMember("new-line")) {
+                    newLine = Ctx::getJsonFieldU64(configFileName, writerJson, "new-line");
+                    if (newLine > 2)
+                        throw ConfigurationException(30001, "bad JSON, invalid \"new-line\" value: " + std::to_string(newLine) + ", expected: one of {0 .. 2}");
+                }
+
+                uint64_t append = 1;
+                if (writerJson.HasMember("append")) {
+                    append = Ctx::getJsonFieldU64(configFileName, writerJson, "append");
+                    if (append > 1)
+                        throw ConfigurationException(30001, "bad JSON, invalid \"append\" value: " + std::to_string(append) + ", expected: one of {0, 1}");
+                }
+
+                uint writeBufferFlushSize = 1048576;
+                if (writerJson.HasMember("write-buffer-flush-size")) {
+                    writeBufferFlushSize = Ctx::getJsonFieldU(configFileName, writerJson, "write-buffer-flush-size");
+                    if (writeBufferFlushSize > 1048576)
+                        throw ConfigurationException(30001, "bad JSON, invalid \"write-buffer-flush-size\" value: " +
+                                                     std::to_string(writeBufferFlushSize) + ", expected: one of {0 .. 1048576}");
+                }
+
+                writer = new WriterFile(ctx, alias + "-writer", replicator2->database, replicator2->builder, replicator2->metadata, output,
+                                     fileTimestampFormat, maxFileSize, newLine, append, writeBufferFlushSize);
+            } else if (writerType == "discard") {
+                writer = new WriterDiscard(ctx, alias + "-writer", replicator2->database, replicator2->builder, replicator2->metadata);
+            } else if (writerType == "kafka") {
+#ifdef LINK_LIBRARY_RDKAFKA
+                uint64_t maxMessageMb = 100;
+                if (writerJson.HasMember("max-message-mb")) {
+                    maxMessageMb = Ctx::getJsonFieldU64(configFileName, writerJson, "max-message-mb");
+                    if (maxMessageMb < 1 || maxMessageMb > WriterKafka::MAX_KAFKA_MESSAGE_MB)
+                        throw ConfigurationException(30001, "bad JSON, invalid \"max-message-mb\" value: " + std::to_string(maxMessageMb) +
+                                                     ", expected: one of {1 .. " + std::to_string(WriterKafka::MAX_KAFKA_MESSAGE_MB) + "}");
+                }
+                replicator2->builder->setMaxMessageMb(maxMessageMb);
+
+                const std::string topic = Ctx::getJsonFieldS(configFileName, Ctx::JSON_TOPIC_LENGTH, writerJson, "topic");
+
+                writer = new WriterKafka(ctx, alias + "-writer", replicator2->database, replicator2->builder, replicator2->metadata, topic);
+
+                if (writerJson.HasMember("properties")) {
+                    const rapidjson::Value& propertiesJson = Ctx::getJsonFieldO(configFileName, writerJson, "properties");
+
+                    for (rapidjson::Value::ConstMemberIterator itr = propertiesJson.MemberBegin(); itr != propertiesJson.MemberEnd(); ++itr) {
+                        const std::string key = itr->name.GetString();
+                        const std::string value = itr->value.GetString();
+                        reinterpret_cast<WriterKafka*>(writer)->addProperty(key, value);
+                    }
+                }
+#else
+                throw ConfigurationException(30001, "bad JSON, invalid \"type\" value: " + writerType +
+                                             ", expected: not \"kafka\" since the code is not compiled");
+#endif /* LINK_LIBRARY_RDKAFKA */
+            } else if (writerType == "zeromq") {
+#if defined(LINK_LIBRARY_PROTOBUF) && defined(LINK_LIBRARY_ZEROMQ)
+                const std::string uri = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, writerJson, "uri");
+                auto* stream = new StreamZeroMQ(ctx, uri);
+                stream->initialize();
+                writer = new WriterStream(ctx, alias + "-writer", replicator2->database, replicator2->builder, replicator2->metadata, stream);
+#else
+                throw ConfigurationException(30001, "bad JSON, invalid \"type\" value: " + writerType +
+                                             ", expected: not \"zeromq\" since the code is not compiled");
+#endif /* defined(LINK_LIBRARY_PROTOBUF) && defined(LINK_LIBRARY_ZEROMQ) */
+            } else if (writerType == "network") {
+#ifdef LINK_LIBRARY_PROTOBUF
+                const std::string uri = Ctx::getJsonFieldS(configFileName, Ctx::JSON_PARAMETER_LENGTH, writerJson, "uri");
+
+                auto* stream = new StreamNetwork(ctx, uri);
+                stream->initialize();
+                writer = new WriterStream(ctx, alias + "-writer", replicator2->database, replicator2->builder, replicator2->metadata, stream);
+#else
+                throw ConfigurationException(30001, "bad JSON, invalid \"type\" value: " + writerType +
+                                             ", expected: not \"network\" since the code is not compiled");
+#endif /* LINK_LIBRARY_PROTOBUF */
+            } else
+                throw ConfigurationException(30001, "bad JSON, invalid \"type\" value: " + writerType +
+                                             R"(, expected: one of {"file", "kafka", "zeromq", "network", "discard"})");
+
+            writers.push_back(writer);
+            writer->initialize();
+            ctx->spawnThread(writer);
+        }
+
+        ctx->mainLoop();
+
+        if (unlikely(ctx->isTraceSet(Ctx::TRACE::THREADS))) {
+            std::ostringstream ss;
+            ss << std::this_thread::get_id();
+            ctx->logTrace(Ctx::TRACE::THREADS, "main (" + ss.str() + ") stop");
+        }
+
+        return 0;
+    }
+
+    void OpenLogReplicator::mainProcessMapping(const rapidjson::Value& readerJson) const {
+        if (readerJson.HasMember("path-mapping")) {
+            const rapidjson::Value& pathMappingArrayJson = Ctx::getJsonFieldA(configFileName, readerJson, "path-mapping");
+
+            if ((pathMappingArrayJson.Size() % 2) != 0)
+                throw ConfigurationException(30001, "bad JSON, invalid \"path-mapping\" value: " +
+                                             std::to_string(pathMappingArrayJson.Size()) + " elements, expected: even number of elements");
+
+            for (rapidjson::SizeType k = 0; k < pathMappingArrayJson.Size() / 2; ++k) {
+                const std::string sourceMapping = Ctx::getJsonFieldS(configFileName, Ctx::MAX_PATH_LENGTH, pathMappingArrayJson, "path-mapping", k * 2);
+                const std::string targetMapping = Ctx::getJsonFieldS(configFileName, Ctx::MAX_PATH_LENGTH, pathMappingArrayJson, "path-mapping", (k * 2) + 1);
+                replicator->addPathMapping(sourceMapping, targetMapping);
             }
         }
-
-        //sleep until killed
-        {
-            unique_lock<mutex> lck(mainMtx);
-            mainThread.wait(lck);
-        }
-
-    } catch(ConfigurationException &ex) {
-        cerr << "ERROR: configuration error: " << ex.msg << endl;
-    } catch(RuntimeException &ex) {
-        cerr << "ERROR: runtime: " << ex.msg << endl;
-    } catch (MemoryException &e) {
-        cerr << "ERROR: memory allocation error for " << e.msg << " for " << e.bytes << " bytes" << endl;
     }
-
-    if (oracleAnalyser != nullptr) {
-        delete oracleAnalyser;
-        oracleAnalyser = nullptr;
-    }
-
-    if (kafkaWriter != nullptr) {
-        delete kafkaWriter;
-        kafkaWriter = nullptr;
-    }
-
-    for (Thread *analyser : analysers)
-        analyser->stop();
-    for (CommandBuffer *commandBuffer : buffers) {
-        unique_lock<mutex> lck(commandBuffer->mtx);
-        commandBuffer->writerCond.notify_all();
-    }
-    for (Thread *analyser : analysers) {
-        analyser->stop();
-        pthread_join(analyser->pthread, nullptr);
-        delete analyser;
-    }
-    analysers.clear();
-
-    for (Thread *writer : writers)
-        writer->stop();
-    for (CommandBuffer *commandBuffer : buffers) {
-        unique_lock<mutex> lck(commandBuffer->mtx);
-        commandBuffer->analysersCond.notify_all();
-    }
-    for (Thread *writer : writers) {
-        pthread_join(writer->pthread, nullptr);
-        delete writer;
-    }
-    writers.clear();
-
-    for (CommandBuffer *commandBuffer : buffers) {
-        commandBuffer->stop();
-        delete commandBuffer;
-    }
-    buffers.clear();
-
-    return 0;
 }
